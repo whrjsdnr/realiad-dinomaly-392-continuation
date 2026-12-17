@@ -1,5 +1,6 @@
 """Use the pinned MV Dinomaly implementation without editing the original runner."""
 from contextlib import ExitStack
+from dataclasses import replace
 import os
 import resource
 import sys
@@ -9,6 +10,7 @@ import numpy as np
 from PIL import Image
 import torch
 from torch.nn import functional as F
+from torchvision.transforms.functional import gaussian_blur
 
 from .inputs import CAMERAS, image_bytes
 
@@ -29,11 +31,39 @@ def save_checkpoint(path, payload):
     temporary.replace(path)
 
 
+def five_view_input(batch, size, device):
+    images = batch["images"]
+    if (tuple(images.shape) != (1, len(CAMERAS), 3, size, size) or images.dtype != torch.float32
+            or not torch.isfinite(images).all()):
+        raise ValueError(f"Expected one finite five-view RGB product at {size} × {size}")
+    views, targets = batch["views"], batch["targets"]
+    if (views != [list(CAMERAS)] or len(targets) != 1 or len(targets[0]) != len(CAMERAS)
+            or tuple(t["view"] for t in targets[0]) != CAMERAS
+            or len({t["product_id"] for t in targets[0]}) != 1):
+        raise ValueError("Expected one product in C1–C5 order")
+    for target in targets[0]:
+        meta = target["metadata"]
+        if (meta["adapter_applied"] != "Dinomaly" or meta["normalization_applied"] != "imagenet"
+                or meta["additional_center_crop_applied"] or tuple(meta["input_size"]) != (size, size)):
+            raise ValueError("Invalid Dinomaly preprocessing contract")
+    return images.flatten(0, 1).to(device, non_blocking=torch.device(device).type == "cuda")
+
+
+def image_scores(output, size):
+    maps = [F.interpolate((1 - F.cosine_similarity(a.float(), b.float())).unsqueeze(1),
+                          size=(size, size), mode="bilinear", align_corners=True)
+            for a, b in zip(*output[:2])]
+    values = gaussian_blur(torch.stack(maps).mean(0), [5, 5], [4., 4.])[:, 0]
+    k = max(1, int(size * size * .01))
+    return values.flatten(1).topk(k, dim=1).values.mean(1)
+
+
 class Runtime:
-    def __init__(self, assets, roots, device, threads, steps):
+    def __init__(self, assets, roots, device, threads, steps, image_size=392):
         torch.set_num_threads(threads)
         self.roots = roots
         self.device = device
+        self.image_size = image_size
         vendor, upstream = assets.prepare_runtime()
         sys.path.insert(0, str(vendor))
         from models.anomaly.dinomaly.integration import Integration
@@ -44,9 +74,28 @@ class Runtime:
         self.gpu_anomaly = gpu_anomaly
         self.transform = get_adapter("Dinomaly")
         self.collate = five_view_collate
-        self.engine = Integration()
+        self.baseline = assets.checked("epoch_0050.pt")
+        class SizedIntegration(Integration):
+            def preprocessing(self, batch, config=None):
+                config = config or self.config
+                return five_view_input(batch, config["input_resolution"][0], config["device"])
+
+            def postprocess_output(self, output, batch):
+                size = self.config["input_resolution"][0]
+                scores = image_scores(output, size).tolist()
+                return [{"view": target["view"], "score": score}
+                        for target, score in zip(batch["targets"][0], scores, strict=True)]
+
+        if image_size == 392:
+            self.engine = Integration()
+        elif image_size == 448:
+            self.transform.spec = replace(self.transform.spec, size=image_size)
+            self.engine = SizedIntegration()
+        else:
+            raise ValueError("Supported Dinomaly resolutions are 392 and 448")
         backbone = assets.checked("dinov2_vitb14_reg4_pretrain.pth")
-        config = assets.model | {"device": device, "source_dir": str(upstream), "backbone_weights": str(backbone),
+        config = assets.model | {"device": device, "input_resolution": [image_size, image_size],
+                                 "source_dir": str(upstream), "backbone_weights": str(backbone),
                                  "seed": assets.settings["seed"], "warmup_steps": 0, "total_steps": max(1, steps),
                                  "learning_rate": assets.settings["learning_rate"]}
         if device == "cuda:0" and not torch.cuda.is_available():
@@ -66,6 +115,9 @@ class Runtime:
         payload = load_checkpoint(path)
         if payload["epoch"] != epoch:
             raise ValueError(f"Expected epoch {epoch}, checkpoint contains {payload['epoch']}")
+        if payload.get("continuation_identity", {}).get("image_size", 392) != self.image_size:
+            if path.resolve() != self.baseline:
+                raise ValueError("Checkpoint resolution differs from the evaluation run")
         self.model.load_state_dict(payload["model"], strict=True)
         self.engine.step = payload["step"]
         return payload
@@ -95,8 +147,8 @@ class Runtime:
 
     def batch(self, row, *, crop, train=False):
         batch = self.collate([self.sample(row, crop=crop, train=train)])
-        if tuple(batch["images"].shape) != (1, len(CAMERAS), 3, 392, 392):
-            raise ValueError("Expected exactly one product with five 392 × 392 RGB views")
+        if tuple(batch["images"].shape) != (1, len(CAMERAS), 3, self.image_size, self.image_size):
+            raise ValueError("Expected exactly one product with five RGB views at the configured resolution")
         return batch
 
     def probe(self, row, backward):

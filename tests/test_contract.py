@@ -66,6 +66,29 @@ class ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Normal-only"):
                 Assets(root).rows(TRAIN)
 
+    def test_resolution_stamps_and_cache_keys_are_separate(self):
+        from dinomaly392.__main__ import bind_resolution, score_key
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bind_resolution(root, 448)
+            bind_resolution(root, 448)
+            with self.assertRaisesRegex(ValueError, "Output directory expects"):
+                bind_resolution(root, 392)
+            self.assertNotEqual(score_key("same-checkpoint", 392), score_key("same-checkpoint", 448))
+
+    def test_dinomaly_high_resolution_maps_preserve_five_scores(self):
+        import torch
+        from dinomaly392.runtime import image_scores
+
+        torch.set_num_threads(1)
+        encoder = torch.ones(5, 2, 32, 32)
+        decoder = encoder.clone()
+        decoder[2].neg_()
+        scores = image_scores(([encoder], [decoder]), 448)
+        self.assertEqual(tuple(scores.shape), (5,))
+        self.assertAlmostEqual(float(scores[2]), 2.0, places=5)
+        self.assertAlmostEqual(float(scores[0]), 0.0, places=5)
+
     def test_training_saves_two_milestones_without_fetching_test_roles(self):
         import torch
         from dinomaly392.__main__ import ready_checkpoints, train
@@ -115,7 +138,7 @@ class ContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            args = SimpleNamespace(out=output, device="cpu", threads=1, resume=False)
+            args = SimpleNamespace(out=output, device="cpu", threads=1, image_size=392, resume=False)
             assets = FakeAssets()
             with patch("dinomaly392.runtime.Runtime", ToyRuntime):
                 train(args, assets, {})

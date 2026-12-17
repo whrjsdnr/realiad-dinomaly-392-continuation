@@ -14,6 +14,10 @@ from .inputs import (Assets, CALIBRATION, CAMERAS, DIAGNOSTICS, TESTS, TRAIN, VA
                      image_bytes, product_key, read_json, run_lock, sha256, write_json)
 
 
+BASE_SIZE = 392
+HIGH_SIZE = 448
+
+
 def verify(args, assets, roots):
     from PIL import Image
 
@@ -35,7 +39,7 @@ def preflight(args, assets, roots):
     from .runtime import Runtime
 
     row = assets.rows(TRAIN)[0]
-    runtime = Runtime(assets, roots, args.device, args.threads, 1)
+    runtime = Runtime(assets, roots, args.device, args.threads, 1, args.image_size)
     runtime.load_model(assets.checked("epoch_0050.pt"), assets.settings["baseline"])
     start = time.monotonic()
     print(json.dumps(runtime.probe(row, args.backward) | {"seconds": time.monotonic() - start}))
@@ -64,14 +68,14 @@ def train(args, assets, roots):
     last = max(targets)
     steps = (last - baseline) * len(rows)
     identity = {"assets": assets.identity, "baseline_sha256": assets.index["files"]["epoch_0050.pt"]["sha256"],
-                "batch_products": 1, "views_per_product": list(CAMERAS), "device": args.device, "threads": args.threads}
+                "image_size": args.image_size, "batch_products": 1, "views_per_product": list(CAMERAS), "device": args.device, "threads": args.threads}
     latest = args.out / "latest.pt"
     state = args.out / "training.json"
     if latest.exists() != args.resume:
         raise ValueError("Use --resume only with an existing latest.pt, or choose a fresh output directory")
     if not args.resume and state.exists():
         raise ValueError("Output directory belongs to another training attempt; choose a new directory")
-    runtime = Runtime(assets, roots, args.device, args.threads, steps)
+    runtime = Runtime(assets, roots, args.device, args.threads, steps, args.image_size)
     engine, model = runtime.engine, runtime.model
     initial_epoch = baseline
     if args.resume:
@@ -80,7 +84,7 @@ def train(args, assets, roots):
         # The checkpoint is authoritative if shutdown happened between its write and the status update.
         initial_epoch = load_checkpoint(latest)["epoch"]
         saved = runtime.load_model(latest, initial_epoch)
-        if saved["continuation_identity"] != identity or not baseline < initial_epoch <= last:
+        if resolution_contract(saved["continuation_identity"]) != identity or not baseline < initial_epoch <= last:
             raise ValueError("Resume checkpoint does not match the frozen continuation")
         engine.optimizer.load_state_dict(saved["optimizer"])
         engine.scheduler.load_state_dict(saved["scheduler"])
@@ -124,20 +128,30 @@ def train(args, assets, roots):
         write_json(state, read_json(state) | {"state": "COMPLETE", "completed_epoch": last})
 
 
+def resolution_contract(contract):
+    return {"image_size": BASE_SIZE} | contract
+
+
 def ready_checkpoints(args, assets):
     from .runtime import load_checkpoint
 
     state = read_json(args.out / "training.json")
-    if state["state"] != "COMPLETE" or state["contract"]["assets"] != assets.identity:
+    contract = resolution_contract(state["contract"])
+    if (state["state"] != "COMPLETE" or contract["assets"] != assets.identity
+            or contract["image_size"] != args.image_size):
         raise ValueError("Finish the frozen warm-start training first")
     paths = {assets.settings["baseline"]: assets.checked("epoch_0050.pt")}
     for epoch in assets.settings["targets"]:
         path = checkpoint_path(args.out, epoch)
         checkpoint = load_checkpoint(path)
-        if checkpoint["epoch"] != epoch or checkpoint["continuation_identity"] != state["contract"]:
+        if checkpoint["epoch"] != epoch or resolution_contract(checkpoint["continuation_identity"]) != contract:
             raise ValueError(f"Unexpected continuation checkpoint at epoch {epoch}")
         paths[epoch] = path
     return paths
+
+
+def score_key(fingerprint, image_size):
+    return fingerprint if image_size == BASE_SIZE else f"{image_size}:{fingerprint}"
 
 
 def scores(db, runtime, rows, key):
@@ -190,17 +204,17 @@ def calibrate(args, assets, roots):
         raise ValueError("Thresholds already frozen for this run")
     paths = ready_checkpoints(args, assets)
     rows = [row for role in CALIBRATION for row in assets.rows(role)]
-    runtime = Runtime(assets, roots, args.device, args.threads, 1)
+    runtime = Runtime(assets, roots, args.device, args.threads, 1, args.image_size)
     contracts = {}
     with closing(connect(args.out)) as journal:
         for epoch, path in paths.items():
             runtime.load_model(path, epoch)
             fingerprint = sha256(path)
-            predictions = scores(journal, runtime, rows, fingerprint)
+            predictions = scores(journal, runtime, rows, score_key(fingerprint, args.image_size))
             limit = select_threshold([r["dinomaly"] for r in predictions], [r["label"] == "NG" for r in rows])
             contracts[str(epoch)] = {"checkpoint_sha256": fingerprint, "threshold": limit,
                                       "fit_metrics": summarize(predictions, assets.settings, limit)}
-    write_json(receipt, {"assets": assets.identity, "roles": list(CALIBRATION),
+    write_json(receipt, {"assets": assets.identity, "roles": list(CALIBRATION), "image_size": args.image_size,
                          "cohorts": {role: assets.index["files"][assets.index["roles"][role]["file"]]["sha256"]
                                      for role in CALIBRATION},
                          "score": "maximum C1–C5 Dinomaly", "target_fnr": .15, "contracts": contracts})
@@ -222,7 +236,8 @@ def test(args, assets, roots):
 
     receipt = args.out / "thresholds.json"
     calibration = read_json(receipt)
-    if calibration["assets"] != assets.identity or calibration["roles"] != list(CALIBRATION):
+    if (calibration["assets"] != assets.identity or calibration["roles"] != list(CALIBRATION)
+            or calibration.get("image_size", BASE_SIZE) != args.image_size):
         raise ValueError("The frozen calibration contract does not match this asset set")
     paths = ready_checkpoints(args, assets)
     fingerprints = {epoch: sha256(path) for epoch, path in paths.items()}
@@ -233,16 +248,16 @@ def test(args, assets, roots):
         raise ValueError("This test already has a complete result")
     rows = assets.rows(args.scope)
     destination.mkdir(parents=True, exist_ok=True)
-    runtime = Runtime(assets, roots, args.device, args.threads, 1)
+    runtime = Runtime(assets, roots, args.device, args.threads, 1, args.image_size)
     summaries = {}
     with closing(connect(args.out)) as journal:
         for epoch, path in paths.items():
             runtime.load_model(path, epoch)
-            data = scores(journal, runtime, rows, fingerprints[epoch])
+            data = scores(journal, runtime, rows, score_key(fingerprints[epoch], args.image_size))
             limit = calibration["contracts"][str(epoch)]["threshold"]
             write_predictions(destination / f"epoch_{epoch:04}.csv", data)
             summaries[str(epoch)] = {"threshold": limit, **sensitivity_scope(data, assets.settings, limit)}
-    write_json(destination / "results.json", {"scope": args.scope, "products": len(rows),
+    write_json(destination / "results.json", {"scope": args.scope, "products": len(rows), "image_size": args.image_size,
                "thresholds_sha256": sha256(receipt), "checkpoints": fingerprints, "epochs": summaries})
 
 
@@ -251,7 +266,8 @@ def arguments():
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--real-root", type=Path, required=True)
     parser.add_argument("--synthetic-root", type=Path)
-    parser.add_argument("--out", type=Path, default=Path("runs/dinomaly392"))
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--image-size", type=int, choices=(BASE_SIZE, HIGH_SIZE), default=BASE_SIZE)
     parser.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     parser.add_argument("--threads", type=int, default=2)
     modes = parser.add_subparsers(dest="mode", required=True)
@@ -266,9 +282,23 @@ def arguments():
     return args
 
 
+def bind_resolution(out, image_size):
+    stamp = out / "resolution.json"
+    if stamp.exists():
+        previous = read_json(stamp)["image_size"]
+    elif (out / "training.json").exists():
+        previous = resolution_contract(read_json(out / "training.json")["contract"])["image_size"]
+    else:
+        previous = image_size
+    if previous != image_size:
+        raise ValueError(f"Output directory expects {previous} × {previous}; choose a separate --out")
+    if not stamp.exists():
+        write_json(stamp, {"image_size": image_size})
+
+
 def main():
     args = arguments()
-    args.out = args.out.resolve()
+    args.out = (args.out or Path(f"runs/dinomaly{args.image_size}")).resolve()
     assets = Assets(args.assets)
     if args.out.is_relative_to(assets.folder):
         raise ValueError("Choose a run output directory outside the asset folder")
@@ -281,6 +311,8 @@ def main():
     commands = {"verify": verify, "preflight": preflight, "train": train, "calibrate": calibrate, "test": test}
     # One writer per run; separate training and Test remain explicit CLI operations.
     with run_lock(args.out):
+        if args.mode in {"train", "calibrate", "test"}:
+            bind_resolution(args.out, args.image_size)
         commands[args.mode](args, assets, roots)
 
 
