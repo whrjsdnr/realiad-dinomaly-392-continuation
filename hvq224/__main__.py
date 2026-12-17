@@ -18,8 +18,7 @@ def verify(args, assets, roots):
     from PIL import Image
 
     assets.prepare_runtime()
-    for name in ("epoch_0050.pt", "dinov2_vitb14_reg4_pretrain.pth"):
-        assets.checked(name)
+    assets.checked("hvq_best.pt")
     counts = {}
     for role in (TRAIN, VALIDATION, *CALIBRATION, *TESTS, *DIAGNOSTICS):
         rows = assets.rows(role)
@@ -36,7 +35,7 @@ def preflight(args, assets, roots):
 
     row = assets.rows(TRAIN)[0]
     runtime = Runtime(assets, roots, args.device, args.threads, 1)
-    runtime.load_model(assets.checked("epoch_0050.pt"), assets.settings["baseline"])
+    runtime.load_model(assets.checked("hvq_best.pt"), assets.settings["baseline"])
     start = time.monotonic()
     print(json.dumps(runtime.probe(row, args.backward) | {"seconds": time.monotonic() - start}))
 
@@ -63,7 +62,7 @@ def train(args, assets, roots):
     targets = assets.settings["targets"]
     last = max(targets)
     steps = (last - baseline) * len(rows)
-    identity = {"assets": assets.identity, "baseline_sha256": assets.index["files"]["epoch_0050.pt"]["sha256"],
+    identity = {"assets": assets.identity, "baseline_sha256": assets.index["files"]["hvq_best.pt"]["sha256"],
                 "batch_products": 1, "views_per_product": list(CAMERAS), "device": args.device, "threads": args.threads}
     latest = args.out / "latest.pt"
     state = args.out / "training.json"
@@ -93,7 +92,7 @@ def train(args, assets, roots):
         if initial_epoch in targets and not milestone.exists():
             os.link(latest, milestone)
     else:
-        runtime.load_model(assets.checked("epoch_0050.pt"), baseline)
+        runtime.load_model(assets.checked("hvq_best.pt"), baseline)
     log = Recorder(args.out / "training.jsonl")
     write_json(state, {"state": "RUNNING", "completed_epoch": initial_epoch, "contract": identity})
     try:
@@ -130,7 +129,7 @@ def ready_checkpoints(args, assets):
     state = read_json(args.out / "training.json")
     if state["state"] != "COMPLETE" or state["contract"]["assets"] != assets.identity:
         raise ValueError("Finish the frozen warm-start training first")
-    paths = {assets.settings["baseline"]: assets.checked("epoch_0050.pt")}
+    paths = {assets.settings["baseline"]: assets.checked("hvq_best.pt")}
     for epoch in assets.settings["targets"]:
         path = checkpoint_path(args.out, epoch)
         checkpoint = load_checkpoint(path)
@@ -152,7 +151,7 @@ def scores(db, runtime, rows, key):
             with db:
                 db.execute("INSERT INTO score VALUES (?,?,?)", (key, identity, json.dumps(values, allow_nan=False)))
         result.append({"product": row["product"], "category": row["category"], "source": row["source"],
-                       "label": row["label"], "rt": row["rt_score"], "dinomaly": max(values.values()),
+                       "label": row["label"], "rt": row["rt_score"], "hvq": max(values.values()),
                        "views": values})
         if index % 100 == 0:
             print(f"{index}/{len(rows)} products", flush=True)
@@ -197,22 +196,22 @@ def calibrate(args, assets, roots):
             runtime.load_model(path, epoch)
             fingerprint = sha256(path)
             predictions = scores(journal, runtime, rows, fingerprint)
-            limit = select_threshold([r["dinomaly"] for r in predictions], [r["label"] == "NG" for r in rows])
+            limit = select_threshold([r["hvq"] for r in predictions], [r["label"] == "NG" for r in rows])
             contracts[str(epoch)] = {"checkpoint_sha256": fingerprint, "threshold": limit,
                                       "fit_metrics": summarize(predictions, assets.settings, limit)}
     write_json(receipt, {"assets": assets.identity, "roles": list(CALIBRATION),
                          "cohorts": {role: assets.index["files"][assets.index["roles"][role]["file"]]["sha256"]
                                      for role in CALIBRATION},
-                         "score": "maximum C1–C5 Dinomaly", "target_fnr": .15, "contracts": contracts})
+                         "score": "maximum C1–C5 heatmap_mean", "target_fnr": .15, "contracts": contracts})
 
 
 def write_predictions(path, rows):
     temporary = path.with_suffix(".tmp")
     with temporary.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("product", "category", "source", "label", "rt", "dinomaly", *CAMERAS))
+        writer.writerow(("product", "category", "source", "label", "rt", "hvq", *CAMERAS))
         for row in rows:
-            writer.writerow([*(row[k] for k in ("product", "category", "source", "label", "rt", "dinomaly")),
+            writer.writerow([*(row[k] for k in ("product", "category", "source", "label", "rt", "hvq")),
                              *(row["views"][cam] for cam in CAMERAS)])
     temporary.replace(path)
 
@@ -251,7 +250,7 @@ def arguments():
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--real-root", type=Path, required=True)
     parser.add_argument("--synthetic-root", type=Path)
-    parser.add_argument("--out", type=Path, default=Path("runs/dinomaly392"))
+    parser.add_argument("--out", type=Path, default=Path("runs/hvq224"))
     parser.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     parser.add_argument("--threads", type=int, default=2)
     modes = parser.add_subparsers(dest="mode", required=True)

@@ -5,9 +5,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import subprocess
-from tempfile import TemporaryDirectory
-from zipfile import ZipFile
 
 CAMERAS = tuple(f"C{i}" for i in range(1, 6))
 TRAIN = "train_ok"
@@ -55,13 +52,13 @@ class Assets:
     def __init__(self, folder):
         self.folder = folder.resolve()
         self.index = read_json(self.folder / "index.json")
-        if self.index["schema"] != "dinomaly392-assets-v1":
+        if self.index["schema"] != "hvq224-assets-v1":
             raise ValueError("Unsupported team asset index")
         self.identity = sha256(self.folder / "index.json")
         self.model = self.index["model"]
         self.settings = self.index["experiment"]
-        if self.model["input_resolution"] != [392, 392] or self.model["view_mode"] != "joint_context":
-            raise ValueError("Expected the frozen 392 × 392 joint-context bundle")
+        if self.model != {"input_resolution": [224, 224], "name": "HVQ-Trans", "views": list(CAMERAS)}:
+            raise ValueError("Expected the frozen 224 × 224 five-view HVQ bundle")
 
     def checked(self, name):
         path = safe_path(self.folder, name)
@@ -91,32 +88,12 @@ class Assets:
         return rows
 
     def prepare_runtime(self):
-        bundle, vendor_zip = (self.checked(name) for name in ("dinomaly-upstream.bundle", "dinomaly-vendor.zip"))
-        root = self.folder / ".runtime"
-        if not root.exists():
-            with TemporaryDirectory(dir=self.folder, prefix=".runtime-") as temp:
-                candidate = Path(temp) / "runtime"
-                vendor = candidate / "vendor"
-                vendor.mkdir(parents=True)
-                with ZipFile(vendor_zip) as archive:
-                    for item in archive.infolist():
-                        safe_path(vendor, item.filename)
-                    archive.extractall(vendor)
-                subprocess.run(["git", "clone", "--quiet", str(bundle), str(candidate / "upstream")], check=True)
-                candidate.replace(root)
-        vendor, upstream = root / "vendor", root / "upstream"
-        with ZipFile(vendor_zip) as archive:
-            for item in archive.infolist():
-                if item.is_dir():
-                    continue
-                path = safe_path(vendor, item.filename)
-                if hashlib.sha256(archive.read(item)).hexdigest() != sha256(path):
-                    raise ValueError(f"Vendor source changed: {item.filename}")
-        revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
-        if revision != self.model["official_commit"]:
-            raise ValueError("Unexpected upstream commit")
-        subprocess.run(["git", "-C", str(upstream), "diff", "--exit-code", "HEAD"], check=True, capture_output=True)
-        return vendor, upstream
+        for name in self.index["files"]:
+            if name.startswith("vendor/"):
+                self.checked(name)
+        loader = self.checked("vendor/hvq_common.py")
+        source = safe_path(self.folder, "vendor/source")
+        return loader, source
 
 
 def image_bytes(roots, view):

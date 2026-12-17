@@ -37,13 +37,13 @@ def metrics(values, truth, threshold):
 
 def summarize(rows, thresholds, dino_limit):
     truth = [row["label"] == "NG" for row in rows]
-    dino = [row["dinomaly"] for row in rows]
-    results = {"dinomaly": metrics(dino, truth, dino_limit)}
+    dino = [row["hvq"] for row in rows]
+    results = {"hvq": metrics(dino, truth, dino_limit)}
     if all(row["rt"] is not None for row in rows):
         rt = np.asarray([row["rt"] for row in rows])
         dino = np.asarray(dino)
         dino_gate = dino / dino_limit if dino_limit > 0 else 1 + dino - dino_limit
         combined = np.maximum(rt / thresholds["rt_cascade_threshold"], dino_gate)
         results.update(rt=metrics(rt, truth, thresholds["rt_standalone_threshold"]),
-                       rt_then_dinomaly=metrics(combined, truth, 1.))
+                       rt_then_hvq=metrics(combined, truth, 1.))
     return results

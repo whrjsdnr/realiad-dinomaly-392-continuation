@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from dinomaly392.evaluation import metrics, select_threshold, summarize
-from dinomaly392.inputs import Assets, CAMERAS, TRAIN, image_bytes, product_key, safe_path
+from hvq224.evaluation import metrics, select_threshold, summarize
+from hvq224.inputs import Assets, CAMERAS, TRAIN, image_bytes, product_key, safe_path
 
 
 class ContractTests(unittest.TestCase):
@@ -26,10 +26,10 @@ class ContractTests(unittest.TestCase):
         self.assertIsNone(report["auprc"])
 
     def test_fixed_cascade_reuses_the_same_product_scores(self):
-        data = [dict(label="OK", rt=.1, dinomaly=.01), dict(label="NG", rt=.2, dinomaly=.3)]
+        data = [dict(label="OK", rt=.1, hvq=.01), dict(label="NG", rt=.2, hvq=.3)]
         result = summarize(data, {"rt_cascade_threshold": .336, "rt_standalone_threshold": .4}, .15)
         self.assertEqual(result["rt"]["fn"], 1)
-        self.assertEqual(result["rt_then_dinomaly"]["fn"], 0)
+        self.assertEqual(result["rt_then_hvq"]["fn"], 0)
 
     def test_image_bytes_are_authenticated_and_paths_are_rooted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -57,8 +57,8 @@ class ContractTests(unittest.TestCase):
             manifest = root / "train.jsonl"
             manifest.write_text(json.dumps(row) + "\n")
             (root / "index.json").write_text(json.dumps({
-                "schema": "dinomaly392-assets-v1", "experiment": {},
-                "model": {"view_mode": "joint_context", "input_resolution": [392, 392]},
+                "schema": "hvq224-assets-v1", "experiment": {},
+                "model": {"name": "HVQ-Trans", "input_resolution": [224, 224], "views": list(CAMERAS)},
                 "files": {manifest.name: {"size": manifest.stat().st_size,
                                          "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}},
                 "roles": {TRAIN: {"file": manifest.name, "products": 1, "defect": 1, "normal": 0}},
@@ -68,13 +68,13 @@ class ContractTests(unittest.TestCase):
 
     def test_training_saves_two_milestones_without_fetching_test_roles(self):
         import torch
-        from dinomaly392.__main__ import ready_checkpoints, train
-        from dinomaly392.runtime import load_checkpoint
+        from hvq224.__main__ import ready_checkpoints, train
+        from hvq224.runtime import load_checkpoint
 
         class FakeAssets:
             identity = "frozen"
-            settings = {"baseline": 50, "targets": [55, 60], "seed": 1}
-            index = {"files": {"epoch_0050.pt": {"sha256": "fixed"}}}
+            settings = {"baseline": 79, "targets": [84, 89], "seed": 1}
+            index = {"files": {"hvq_best.pt": {"sha256": "fixed"}}}
 
             def checked(self, name):
                 return Path(name)
@@ -117,10 +117,10 @@ class ContractTests(unittest.TestCase):
             output = Path(tmp)
             args = SimpleNamespace(out=output, device="cpu", threads=1, resume=False)
             assets = FakeAssets()
-            with patch("dinomaly392.runtime.Runtime", ToyRuntime):
+            with patch("hvq224.runtime.Runtime", ToyRuntime):
                 train(args, assets, {})
-            self.assertEqual(set(ready_checkpoints(args, assets)), {50, 55, 60})
-            self.assertEqual(load_checkpoint(output / "epoch_0055.pt")["step"], 52515)
-            self.assertEqual(load_checkpoint(output / "epoch_0060.pt")["step"], 52530)
+            self.assertEqual(set(ready_checkpoints(args, assets)), {79, 84, 89})
+            self.assertEqual(load_checkpoint(output / "epoch_0084.pt")["step"], 52515)
+            self.assertEqual(load_checkpoint(output / "epoch_0089.pt")["step"], 52530)
             self.assertFalse((output / "tests").exists())
             self.assertFalse((output / "thresholds.json").exists())
