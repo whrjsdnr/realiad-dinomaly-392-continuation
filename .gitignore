@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+.pytest_cache/
+team-assets/
+runs/
+*.pt
+*.pth
+*.zip
+*.bundle
+*.sqlite*
+*.jsonl
