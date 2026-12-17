@@ -7,7 +7,7 @@
 - Linux 또는 WSL, Python 3.12, Git, unzip, uv. 팀 GPU에서 학습할 때는 CUDA 12.1용 PyTorch 2.5.1을 지원하는 드라이버가 필요하다. `--device cpu`도 지원하며 대규모 학습 전에 소량으로 속도와 메모리를 확인한다.
 - 별도로 전달받은 `Dinomaly392_team_assets.zip`과 `.zip.sha256`. ZIP에는 epoch 50, DINOv2 백본, 고정 Dinomaly 소스, 평가·학습 명단과 데이터 감사 요약이 들어 있다.
 - 공유 Real-IAD 원본 디렉터리와 통합 합성 데이터 디렉터리. 두 경로는 품목 폴더가 바로 보이는 지점이다. ZIP은 해당 이미지의 상대 경로와 SHA-256을 제공한다.
-- 학습 체크포인트와 결과를 넣을 로컬 디스크. 교육용 복사가 여러 개 생길 수 있어 **15 GiB 이상 여유**를 권장한다.
+- 학습 체크포인트와 결과를 넣을 로컬 디스크. 중간 체크포인트 파일이 여러 개 생길 수 있어 **15 GiB 이상 여유**를 권장한다.
 
 ```bash
 git clone https://github.com/whrjsdnr/realiad-dinomaly-392-continuation.git
@@ -28,7 +28,7 @@ DEVICE=cuda:0
 dino() {
   uv run --frozen python -m dinomaly392 \
     --assets "$ASSETS" --real-root "$REAL_ROOT" --synthetic-root "$SYNTHETIC_ROOT" \
-    --out "$RUN_DIR" --device "$DEVICE" --threads 2 --batch-products 4 "$@"
+    --out "$RUN_DIR" --device "$DEVICE" --threads 2 "$@"
 }
 ```
 
@@ -41,7 +41,7 @@ dino preflight --backward
 
 `verify`는 ZIP에서 가져온 가중치·매니페스트·소스 해시를 확인하고 각 데이터 역할의 첫 제품 C1~C5를 디코딩한다. 전수 이미지 확인은 `dino verify --all-images`로 실행한다. 실제 학습과 추론은 처리하는 이미지의 SHA-256을 다시 확인한다. `preflight --backward`는 정상 학습 제품만 로딩해 순전파·역전파와 배치 모양을 확인한다. 이 동작의 optimizer 업데이트는 0회다. 두 단계가 통과한 GPU에서 다음으로 넘어간다.
 
-GPU가 없는 환경에서 한 제품만 확인하려면 `--device cpu --batch-products 1`을 사용한다. CPU에서 설치한 별도 PyTorch 환경의 경우 현재 환경의 `python -m dinomaly392`로 직접 실행해도 된다. 물리 배치를 바꾸면 기존 GPU 4제품 배치의 결과와 같은 조건으로 비교할 수 있는지 따로 확인한다.
+GPU가 없는 환경에서는 `--device cpu`를 사용한다. CPU에서 설치한 별도 PyTorch 환경의 경우 현재 환경의 `python -m dinomaly392`로 직접 실행해도 된다. CPU와 GPU 모두 제품 1개와 그 제품의 C1~C5 이미지 5장을 한 번에 입력한다.
 
 ## 2. 정상 데이터로 10 epoch 추가 학습
 
@@ -51,7 +51,7 @@ dino train
 dino train --resume
 ```
 
-50 epoch 모델 가중치에서 새 optimizer를 시작하는 warm-start다. 기존 50 epoch 학습의 optimizer·스케줄러를 그대로 이어받는 실험과는 학습 조건이 다르다. 시작 학습률은 0.0002이고, 추가 10 epoch에 대해 cosine 스케줄을 사용한다. 초기 체크포인트의 step은 공식 Dinomaly hard-mining 진행 상태에 유지한다. 학습·정상 검증은 392×392 승인 크롭을 사용한다. 배치 4는 **제품 4개 × 제품당 5시점**을 뜻한다.
+50 epoch 모델 가중치에서 새 optimizer를 시작하는 warm-start다. 기존 50 epoch 학습의 optimizer·스케줄러를 그대로 이어받는 실험과는 학습 조건이 다르다. 시작 학습률은 0.0002이고, 추가 10 epoch에 대해 cosine 스케줄을 사용한다. 초기 체크포인트의 step은 공식 Dinomaly hard-mining 진행 상태에 유지한다. 학습·정상 검증은 392×392 승인 크롭을 사용한다. **제품 1개(C1~C5 이미지 5장)마다 optimizer를 한 번 업데이트**한다. 입력 모양은 `[1, 5, 3, 392, 392]`이며 gradient accumulation은 사용하지 않는다. 정상 1,200제품 기준으로 한 epoch는 1,200번, 추가 10 epoch는 12,000번 업데이트한다. 최초 50 epoch 모델의 기존 학습은 제품 4개 배치였다.
 
 매 epoch 완료 시 `latest.pt`를 저장하고, 55·60 epoch는 별도 파일로 보존한다. 중단되면 마지막으로 완료된 epoch 경계에서 이어서 실행한다. 로그는 `training.jsonl`, 완료 상태는 `training.json`에서 확인한다. 학습 명령의 입출력은 정상 학습과 정상 검증으로 제한된다.
 
@@ -93,4 +93,4 @@ done
 uv run --frozen python -m unittest discover -s tests -v
 ```
 
-팀 배포 전 검증 범위는 로컬 CPU 입력·체크포인트·순전파·역전파 점검과 단위 검증이다. 팀 GPU의 실제 배치 4 메모리와 처리 시간은 팀 환경에서 측정한다.
+팀 배포 전 검증 범위는 로컬 CPU 입력·체크포인트·순전파·역전파 점검과 단위 검증이다. 팀 GPU의 제품 1개·5시점 배치 메모리와 처리 시간은 팀 환경에서 측정한다.

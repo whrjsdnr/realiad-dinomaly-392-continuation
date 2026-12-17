@@ -69,6 +69,7 @@ class ContractTests(unittest.TestCase):
     def test_training_saves_two_milestones_without_fetching_test_roles(self):
         import torch
         from dinomaly392.__main__ import ready_checkpoints, train
+        from dinomaly392.runtime import load_checkpoint
 
         class FakeAssets:
             identity = "frozen"
@@ -81,7 +82,7 @@ class ContractTests(unittest.TestCase):
             def rows(self, role):
                 if role not in ("train_ok", "training_validation_ok"):
                     raise AssertionError(f"Training requested {role}")
-                return [{"label": "OK"}]
+                return [{"label": "OK", "product": str(index)} for index in range(3 if role == TRAIN else 1)]
 
         class ToyRuntime:
             def __init__(self, *_):
@@ -93,6 +94,7 @@ class ContractTests(unittest.TestCase):
                     step=0, training_step=self.training_step)
 
             def training_step(self, model, batch, recorder):
+                assert isinstance(batch, dict) and "product" in batch
                 self.engine.optimizer.zero_grad()
                 model(torch.ones(1, 1)).square().mean().backward()
                 self.engine.optimizer.step()
@@ -113,10 +115,12 @@ class ContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            args = SimpleNamespace(out=output, device="cpu", threads=1, batch_products=1, resume=False)
+            args = SimpleNamespace(out=output, device="cpu", threads=1, resume=False)
             assets = FakeAssets()
             with patch("dinomaly392.runtime.Runtime", ToyRuntime):
                 train(args, assets, {})
             self.assertEqual(set(ready_checkpoints(args, assets)), {50, 55, 60})
+            self.assertEqual(load_checkpoint(output / "epoch_0055.pt")["step"], 52515)
+            self.assertEqual(load_checkpoint(output / "epoch_0060.pt")["step"], 52530)
             self.assertFalse((output / "tests").exists())
             self.assertFalse((output / "thresholds.json").exists())

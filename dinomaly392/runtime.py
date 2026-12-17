@@ -93,11 +93,14 @@ class Runtime:
         return {"images": torch.stack([target["image"] for target in targets]), "views": list(CAMERAS),
                 "product_id": row["product"], "targets": targets, "metadata": {"complete": True}}
 
-    def batch(self, rows, *, crop, train=False):
-        return self.collate([self.sample(row, crop=crop, train=train) for row in rows])
+    def batch(self, row, *, crop, train=False):
+        batch = self.collate([self.sample(row, crop=crop, train=train)])
+        if tuple(batch["images"].shape) != (1, len(CAMERAS), 3, 392, 392):
+            raise ValueError("Expected exactly one product with five 392 × 392 RGB views")
+        return batch
 
-    def probe(self, rows, backward):
-        batch = self.batch(rows, crop=True, train=True)
+    def probe(self, row, backward):
+        batch = self.batch(row, crop=True, train=True)
         with self.device_context():
             if backward:
                 self.model.train()
@@ -128,12 +131,12 @@ class Runtime:
             raise ValueError("Nonfinite normal validation loss")
         return value
 
-    def validation_loss(self, rows):
-        return self._validation_loss(self.batch(rows, crop=True))
+    def validation_loss(self, row):
+        return self._validation_loss(self.batch(row, crop=True))
 
     def predict(self, row):
         with self.device_context():
-            output = self.engine.predict_original(self.model, self.batch([row], crop=False))
+            output = self.engine.predict_original(self.model, self.batch(row, crop=False))
         values = {entry["view"]: float(entry["score"]) for entry in output}
         if set(values) != set(CAMERAS) or not np.isfinite(list(values.values())).all():
             raise ValueError(f"Invalid Dinomaly scores: {row['product']}")

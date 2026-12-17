@@ -4,7 +4,6 @@ from collections import defaultdict
 from contextlib import closing
 import csv
 import json
-import math
 import os
 from pathlib import Path
 import random
@@ -35,11 +34,11 @@ def verify(args, assets, roots):
 def preflight(args, assets, roots):
     from .runtime import Runtime
 
-    rows = assets.rows(TRAIN)[:args.batch_products]
+    row = assets.rows(TRAIN)[0]
     runtime = Runtime(assets, roots, args.device, args.threads, 1)
     runtime.load_model(assets.checked("epoch_0050.pt"), assets.settings["baseline"])
     start = time.monotonic()
-    print(json.dumps(runtime.probe(rows, args.backward) | {"seconds": time.monotonic() - start}))
+    print(json.dumps(runtime.probe(row, args.backward) | {"seconds": time.monotonic() - start}))
 
 
 class Recorder:
@@ -49,11 +48,6 @@ class Recorder:
     def log(self, **data):
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(data, allow_nan=False) + "\n")
-
-
-def batches(rows, size):
-    for offset in range(0, len(rows), size):
-        yield rows[offset:offset + size]
 
 
 def checkpoint_path(out, epoch):
@@ -68,9 +62,9 @@ def train(args, assets, roots):
     baseline = assets.settings["baseline"]
     targets = assets.settings["targets"]
     last = max(targets)
-    steps = (last - baseline) * math.ceil(len(rows) / args.batch_products)
+    steps = (last - baseline) * len(rows)
     identity = {"assets": assets.identity, "baseline_sha256": assets.index["files"]["epoch_0050.pt"]["sha256"],
-                "batch_products": args.batch_products, "device": args.device, "threads": args.threads}
+                "batch_products": 1, "views_per_product": list(CAMERAS), "device": args.device, "threads": args.threads}
     latest = args.out / "latest.pt"
     state = args.out / "training.json"
     if latest.exists() != args.resume:
@@ -108,9 +102,9 @@ def train(args, assets, roots):
             ordered = rows.copy()
             random.Random(assets.settings["seed"] + epoch).shuffle(ordered)
             with runtime.device_context():
-                for group in batches(ordered, args.batch_products):
-                    engine.training_step(model, runtime.batch(group, crop=True, train=True), log)
-            total_loss = sum(len(group) * runtime.validation_loss(group) for group in batches(validation, args.batch_products))
+                for row in ordered:
+                    engine.training_step(model, runtime.batch(row, crop=True, train=True), log)
+            total_loss = sum(runtime.validation_loss(row) for row in validation)
             val_loss = total_loss / len(validation)
             log.log(epoch=epoch, phase="validation_normal", reconstruction_loss=val_loss)
             save_checkpoint(latest, {"model": model.state_dict(), "optimizer": engine.optimizer.state_dict(),
@@ -260,7 +254,6 @@ def arguments():
     parser.add_argument("--out", type=Path, default=Path("runs/dinomaly392"))
     parser.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     parser.add_argument("--threads", type=int, default=2)
-    parser.add_argument("--batch-products", type=int, default=4)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("verify").add_argument("--all-images", action="store_true")
     modes.add_parser("preflight").add_argument("--backward", action="store_true")
@@ -268,8 +261,8 @@ def arguments():
     modes.add_parser("calibrate")
     modes.add_parser("test").add_argument("--scope", required=True, choices=(*TESTS, *DIAGNOSTICS))
     args = parser.parse_args()
-    if args.threads < 1 or args.batch_products < 1:
-        parser.error("Threads and batch size must be positive")
+    if args.threads < 1:
+        parser.error("Threads must be positive")
     return args
 
 
