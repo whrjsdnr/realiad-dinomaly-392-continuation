@@ -66,6 +66,30 @@ class ContractTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Normal-only"):
                 Assets(root).rows(TRAIN)
 
+    def test_resolution_stamps_and_cache_keys_are_separate(self):
+        from hvq224.__main__ import bind_resolution, score_key
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bind_resolution(root, 320)
+            bind_resolution(root, 320)
+            with self.assertRaisesRegex(ValueError, "Output directory expects"):
+                bind_resolution(root, 224)
+            self.assertNotEqual(score_key("same-checkpoint", 224), score_key("same-checkpoint", 320))
+
+    def test_high_resolution_baseline_resizes_only_the_two_hvq_position_tables(self):
+        import torch
+        from hvq224.runtime import baseline_weights
+
+        row = torch.arange(28, dtype=torch.float32).reshape(14, 2)
+        other = torch.ones(1)
+        weights = {"pos_embed.row_embed.weight": row, "pos_embed.col_embed.weight": row,
+                   "output_proj_list.0.weight": other}
+        result = baseline_weights({"state_dict": weights}, 320)
+        self.assertEqual(result["pos_embed.row_embed.weight"].shape, (20, 2))
+        self.assertEqual(result["pos_embed.col_embed.weight"].shape, (20, 2))
+        self.assertIs(result["output_proj_list.0.weight"], other)
+        self.assertIs(baseline_weights({"state_dict": weights}, 224)["pos_embed.row_embed.weight"], row)
+
     def test_training_saves_two_milestones_without_fetching_test_roles(self):
         import torch
         from hvq224.__main__ import ready_checkpoints, train
@@ -115,7 +139,7 @@ class ContractTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            args = SimpleNamespace(out=output, device="cpu", threads=1, resume=False)
+            args = SimpleNamespace(out=output, device="cpu", threads=1, image_size=224, resume=False)
             assets = FakeAssets()
             with patch("hvq224.runtime.Runtime", ToyRuntime):
                 train(args, assets, {})

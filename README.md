@@ -1,4 +1,4 @@
-# Real-IAD HVQ-Trans 224×224 비교군
+# Real-IAD HVQ-Trans 224·320 해상도 비교군
 
 이 브랜치는 `main`의 Dinomaly 실험에 대응하는 **HVQ-Trans 비교군**이다. 최초 79 epoch 체크포인트를 시작점으로 **84·89 epoch** 모델을 만든다. Dinomaly 50·55·60과 각각 **추가 0·5·10 epoch**로 대응시킨다.
 
@@ -10,7 +10,7 @@
 | 학습 단위 | **한 제품의 C1~C5 이미지 5장, optimizer 업데이트 1회** |
 | 평가 | 원본 Test, 합성 미세불량 Final, 골든셋 V1~V4를 각각 실행 |
 
-HVQ는 기존 **224×224** 입력을 쓰며, 인코더·코드북·Transformer를 동결하고 해당 품목의 **출력 projection만** 갱신한다. AdamW 학습률은 기존 Phase 2 projection 학습 기준인 `1e-5`다. HVQ와 Dinomaly는 각자 원래 입력 크기와 학습 대상 가중치를 유지한다. 이 결과는 **기존 검사 구성과 추가 학습 효과의 비교**에 사용한다.
+HVQ는 **224×224 또는 320×320** 입력을 쓰며, 인코더·코드북·Transformer를 동결하고 해당 품목의 **출력 projection만** 갱신한다. AdamW 학습률은 기존 Phase 2 projection 학습 기준인 `1e-5`다. 같은 모델에서 기존 해상도와 고해상도를 비교하고, Dinomaly와는 같은 데이터 및 추가 학습량에서 결과를 비교한다.
 
 ## 준비물과 설치
 
@@ -31,17 +31,31 @@ unzip "$ASSET_ARCHIVE" -d /path/to/hvq-experiment-data
 ASSETS=/path/to/hvq-experiment-data/team-assets
 REAL_ROOT=/path/to/Real-IAD/dataset
 SYNTHETIC_ROOT=/path/to/Real-IAD-Synthetic
-RUN_DIR=/path/to/runs/hvq224
+IMAGE_SIZE=320  # 기존 해상도 대조군은 224
+RUN_DIR=/path/to/runs/hvq-$IMAGE_SIZE
 DEVICE=cuda:0
 
 hvq() {
   uv run --frozen python -m hvq224 \
     --assets "$ASSETS" --real-root "$REAL_ROOT" --synthetic-root "$SYNTHETIC_ROOT" \
-    --out "$RUN_DIR" --device "$DEVICE" --threads 2 "$@"
+    --out "$RUN_DIR" --image-size "$IMAGE_SIZE" --device "$DEVICE" --threads 2 "$@"
 }
 ```
 
 GPU가 없는 환경에서는 `DEVICE=cpu`를 지정한다. CPU용 PyTorch가 설치된 환경에서는 `python -m hvq224`를 직접 실행할 수도 있다.
+
+## 해상도 비교
+
+| 실험군 | 옵션 | 예시 결과 폴더 |
+|---|---|---|
+| 기존 크기 | `--image-size 224` | `runs/hvq-224` |
+| 고해상도 | `--image-size 320` | `runs/hvq-320` |
+
+위의 `IMAGE_SIZE`와 `RUN_DIR`을 함께 바꾸고, 각 해상도에서 사전 점검·학습·보정·Test 순서를 각각 수행한다. 두 실험군은 같은 초기 체크포인트와 데이터 ZIP, 제품 1개·5시점 배치, 추가 10 epoch를 사용한다. **기존 ZIP을 그대로 사용한다.**
+
+특징 격자는 14×14에서 20×20으로 바뀐다. 79 epoch 체크포인트의 학습된 행·열 위치 임베딩만 14→20으로 선형 보간한다. 나머지 가중치는 그대로 불러오며, 추가 학습은 품목별 출력 projection에만 적용한다.
+
+해상도별 출력 폴더, 추론 캐시, 체크포인트와 임계값은 별도로 관리한다. 한 폴더에서 다른 해상도로 학습을 이어가거나 보정값을 교차 적용하면 실행이 차단된다. 고해상도 모델의 GPU 최대 메모리는 팀 환경의 사전 점검에서 확인한다.
 
 ## 1. 검증 후 학습
 
@@ -53,7 +67,7 @@ hvq train
 hvq train --resume
 ```
 
-`verify`의 기본 동작은 파일 해시와 각 데이터 명단의 첫 제품을 확인하는 것이다. `verify --all-images`로 전체 이미지의 해시와 읽기 상태를 확인할 수 있다. `preflight --backward`에서 실제 정상 제품 1개로 유한한 손실·projection gradient와 `[5, 3, 224, 224]` 입력을 확인한다. 사전 점검의 optimizer 업데이트는 0회다.
+`verify`의 기본 동작은 파일 해시와 각 데이터 명단의 첫 제품을 확인하는 것이다. `verify --all-images`로 전체 이미지의 해시와 읽기 상태를 확인할 수 있다. `preflight --backward`에서 실제 정상 제품 1개로 유한한 손실·projection gradient와 `[5, 3, IMAGE_SIZE, IMAGE_SIZE]` 입력을 확인한다. 사전 점검의 optimizer 업데이트는 0회다.
 
 정식 학습은 10 epoch 동안 정상 제품과 정상 검증만 읽는다. 제품마다 한 번 업데이트하고, 각 epoch의 `latest.pt`와 84·89 epoch를 저장한다. 모델 학습 로그는 `training.jsonl`, 완료 상태는 `training.json`에 기록한다. 학습·정상 검증은 공통 명단의 승인 크롭을 사용한다.
 
@@ -68,7 +82,7 @@ for version in V1 V2 V3 V4; do
 done
 ```
 
-보정·Test는 **전체 프레임을 224×224로 변환**한다. PyTorch FP32의 시점별 **heatmap_mean**을 계산하고, C1~C5 최대값을 제품 점수로 쓴다. 79·84·89 epoch 모두 원본 보정군에서 **미검률 15% 이내의 최소 과검률** 임계값을 따로 고정한다. 과거 ONNX FP16 임계값은 이번 비교에 재사용하지 않는다. 합성 미세불량에서 15%를 충족하는지는 별도 Test로 확인한다.
+보정·Test는 **전체 프레임을 선택한 크기로 변환**한다. PyTorch FP32의 시점별 **heatmap_mean**을 계산하고, C1~C5 최대값을 제품 점수로 쓴다. 79·84·89 epoch 모두 원본 보정군에서 **미검률 15% 이내의 최소 과검률** 임계값을 따로 고정한다. 과거 ONNX FP16 임계값은 이번 비교에 재사용하지 않는다. 합성 미세불량에서 15%를 충족하는지는 별도 Test로 확인한다.
 
 | 평가 | 제품 구성 |
 |---|---|
